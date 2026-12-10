@@ -5,14 +5,17 @@
 """Class for v2 P2P protocol (see BIP 324)"""
 
 import random
+import unittest
 
 from .crypto.bip324_cipher import FSChaCha20Poly1305
 from .crypto.chacha20 import FSChaCha20
 from .crypto.ellswift import ellswift_create, ellswift_ecdh_xonly
 from .crypto.hkdf import hkdf_sha256
 from .key import TaggedHash
-from .messages import MAGIC_BYTES
-from .util import assert_equal
+from .messages import (
+    MAGIC_BYTES,
+    ser_compact_size,
+)
 
 
 CHACHA20POLY1305_EXPANSION = 16
@@ -20,6 +23,7 @@ HEADER_LEN = 1
 IGNORE_BIT_POS = 7
 LENGTH_FIELD_LEN = 3
 MAX_GARBAGE_LEN = 4095
+MAX_NEGOTIATION_PACKET_CONTENTS_LEN = 4000000
 
 SHORTID = {
     1: b"addr",
@@ -57,6 +61,72 @@ SHORTID = {
 MSGTYPE_TO_SHORTID = {msgtype: shortid for shortid, msgtype in SHORTID.items()}
 
 
+def ser_negotiation_packet(features):
+    """Serialize (header, payload) pairs into the contents of a negotiation packet."""
+    return b"".join(ser_compact_size(1 + len(payload)) + bytes([header]) + payload for header, payload in features)
+
+
+def parse_negotiation_packet(contents):
+    """Return a dict mapping headers to payloads in order of appearance, or None if `contents` cannot be parsed."""
+    features = {}
+    pos = 0
+    while pos < len(contents):
+        # Read a minimally encoded CompactSize.
+        length = contents[pos]
+        pos += 1
+        if length >= 0xfd:
+            size, minimum = {0xfd: (2, 0xfd), 0xfe: (4, 0x10000), 0xff: (8, 0x100000000)}[length]
+            if size > len(contents) - pos:
+                return None
+            length = int.from_bytes(contents[pos:pos + size], 'little')
+            pos += size
+            if length < minimum:
+                return None
+        # The length covers the header as well as the payload.
+        if length == 0 or length > len(contents) - pos:
+            return None
+        header, payload = contents[pos], contents[pos + 1:pos + length]
+        pos += length
+        # Only the first occurrence of a header counts.
+        if header not in features:
+            features[header] = payload
+    return features
+
+
+class TransportFeature:
+    """A transport feature that an EncryptedP2PState negotiates in its version packet.
+
+    The responder advertises its features and the initiator selects from them. A feature is negotiated if it is
+    in both version packets. Negotiated features can exchange feature packets before any P2P message is sent.
+    """
+    header = None  # 1 to 255
+    incompatible = ()  # headers of the features this one cannot be negotiated together with
+
+    def get_advertisement(self):
+        """(Responder) Returns the payload to advertise the feature with."""
+        return b""
+
+    def process_advertisement(self, payload):
+        """(Initiator) Returns the payload to select the advertised feature with, or None to not select it."""
+        return b""
+
+    def process_selection(self, payload):
+        """(Responder) Returns whether the feature can be performed with the payload it was selected with."""
+        return True
+
+    def get_feature_packets(self):
+        """Returns the contents, without header, of the feature packets to send now."""
+        return []
+
+    def process_feature_packet(self, data):
+        """Returns whether the received feature packet, given without header, is one that was expected."""
+        return False
+
+    def is_complete(self):
+        """Returns whether all feature packets of the feature have been sent and received."""
+        return True
+
+
 class EncryptedP2PState:
     """A class for managing the state when v2 P2P protocol is used. Performs initial v2 handshake and encrypts/decrypts
     P2P messages. P2PConnection uses an object of this class.
@@ -77,6 +147,9 @@ class EncryptedP2PState:
                 1. initiator using initiate_v2_handshake(), complete_handshake() and authenticate_handshake()
                 2. responder using respond_v2_handshake(), complete_handshake() and authenticate_handshake()
             - initialize_v2_transport() sets various BIP324 derived keys and ciphers.
+            - if `features` is set, they are negotiated in the version packets: a responder advertises them in
+              complete_handshake(), and an initiator selects from the advertised ones in authenticate_handshake(),
+              which also exchanges the feature packets of the negotiated features.
 
         encrypt/decrypt v2 P2P messages using v2_enc_packet() and v2_receive_packet().
     """
@@ -94,7 +167,15 @@ class EncryptedP2PState:
         # has been decrypted. set to -1 if decryption hasn't been done yet.
         self.contents_len = -1
         self.found_garbage_terminator = False
-        self.transport_version = b''
+        self.transport_version = b''  # contents of the version packet to send if there are no features to negotiate
+        self.features = []  # TransportFeature objects to negotiate
+        self.received_features = None  # features in the received version packet, as a dict of header to payload
+        self.negotiated_features = None  # the TransportFeature objects that were negotiated, in order of selection
+        self.handshake_to_send = b""  # bytes to be sent to the peer as a result of authenticate_handshake()
+        # whether a version packet that does not depend on the peer's is sent along with the garbage terminator,
+        # rather than once the peer's garbage terminator is received. BIP324 allows both.
+        self.pipeline_version_packet = True
+        self.version_to_send = None  # contents of a version packet awaiting the peer's garbage terminator
 
     @staticmethod
     def v2_ecdh(priv, ellswift_theirs, ellswift_ours, initiating):
@@ -166,17 +247,39 @@ class EncryptedP2PState:
         self.initialize_v2_transport(ecdh_secret)
         # Send garbage terminator
         msg_to_send = self.peer['send_garbage_terminator']
+        # An initiator with features selects from those the responder advertises, so it can only send its version
+        # packet once it has received the responder's (see authenticate_handshake()). Its garbage terminator does
+        # not wait for that, as the responder may not send its version packet before it has received it.
+        if not self.features or not self.initiating:
+            if self.features:
+                # A responder advertises its features.
+                advertisement = [(feature.header, feature.get_advertisement()) for feature in self.features]
+                version_contents = ser_negotiation_packet(advertisement)
+            else:
+                version_contents = self.transport_version
+            if self.pipeline_version_packet:
+                msg_to_send += self.v2_version_packet(version_contents)
+            else:
+                self.version_to_send = version_contents
+        return 64 - len(self.received_prefix), msg_to_send
+
+    def v2_version_packet(self, version_contents):
+        """Returns optional decoy packets and a version packet with the given contents, to follow the garbage
+        terminator."""
+        msg_to_send = b""
         # Optionally send decoy packets after garbage terminator.
         aad = self.sent_garbage
         for decoy_content_len in [random.randint(1, 100) for _ in range(random.randint(0, 10))]:
             msg_to_send += self.v2_enc_packet(decoy_content_len * b'\x00', aad=aad, ignore=True)
             aad = b''
         # Send version packet.
-        msg_to_send += self.v2_enc_packet(self.transport_version, aad=aad)
-        return 64 - len(self.received_prefix), msg_to_send
+        msg_to_send += self.v2_enc_packet(version_contents, aad=aad)
+        return msg_to_send
 
     def authenticate_handshake(self, response):
         """ Ensures that the received optional decoy packets and transport version packet are authenticated.
+        Negotiates features, if any, and exchanges their feature packets. Anything that is to be sent to the peer
+        as a result is added to `handshake_to_send`.
         Marks the v2 handshake as complete. Done by both initiator and responder.
 
         Returns:
@@ -196,6 +299,9 @@ class EncryptedP2PState:
                     # This includes skipping decoys and authenticating the received garbage.
                     self.found_garbage_terminator = True
                     self.received_garbage = received_garbage[:-16]
+                    if self.version_to_send is not None:
+                        self.handshake_to_send += self.v2_version_packet(self.version_to_send)
+                        self.version_to_send = None
                     break
                 else:
                     # don't update recvbuf since more bytes need to be received
@@ -208,7 +314,7 @@ class EncryptedP2PState:
                 # disconnect since garbage terminator was not seen after 4 KiB of garbage.
                 return processed_length, False
 
-        # Process optional decoy packets and transport version packet
+        # Process optional decoy packets, transport version packet, and feature packets of negotiated features
         while not self.tried_v2_handshake:
             length, contents = self.v2_receive_packet(response, aad=self.received_garbage)
             if length == -1:
@@ -217,13 +323,63 @@ class EncryptedP2PState:
                 return processed_length, True
             processed_length += length
             self.received_garbage = b""
-            # decoy packets have contents = None. v2 handshake is complete only when version packet
-            # (can be empty with contents = b"") with contents != None is received.
-            if contents is not None:
-                assert_equal(contents, b"")  # currently TestNode sends an empty version packet
-                self.tried_v2_handshake = True
-                return processed_length, True
             response = response[length:]
+            # decoy packets have contents = None. v2 handshake is complete only when version packet
+            # (can be empty with contents = b"") with contents != None is received, and the negotiated
+            # features, if any, are complete.
+            if contents is None:
+                continue
+            if self.received_features is None:
+                self.process_version_packet(contents)
+            else:
+                self.process_feature_packet(contents)
+        return processed_length, True
+
+    def process_version_packet(self, contents):
+        """Negotiates features based on the received version packet: an initiator selects from the features which
+        the responder advertised in it, and a responder learns which of its features the initiator selected."""
+        self.received_features = parse_negotiation_packet(contents)
+        assert self.received_features is not None
+        self.negotiated_features = []
+        selection = []
+        for header, payload in self.received_features.items():
+            feature = next((f for f in self.features if f.header == header), None)
+            incompatible = feature is not None and any(
+                header in f.incompatible or f.header in feature.incompatible for f in self.negotiated_features)
+            if self.initiating:
+                # Unsupported features are ignored, and so are those incompatible with an earlier selected one.
+                if feature is None or incompatible:
+                    continue
+                selection_payload = feature.process_advertisement(payload)
+                if selection_payload is None:
+                    continue
+                selection.append((header, selection_payload))
+            else:
+                # TestNode only selects features that were advertised to it, and that are compatible.
+                assert feature is not None
+                assert not incompatible
+                assert feature.process_selection(payload)
+            self.negotiated_features.append(feature)
+        if self.features and self.initiating:
+            self.handshake_to_send += self.v2_version_packet(ser_negotiation_packet(selection))
+        self.continue_features()
+
+    def process_feature_packet(self, contents):
+        """Hands a received feature packet to the negotiated feature whose header it starts with."""
+        assert len(contents) > 0
+        feature = next((f for f in self.negotiated_features if f.header == contents[0]), None)
+        assert feature is not None
+        assert feature.process_feature_packet(contents[1:])
+        self.continue_features()
+
+    def continue_features(self):
+        """Queues the feature packets which negotiated features are ready to send. The v2 handshake is complete
+        once every negotiated feature is."""
+        for feature in self.negotiated_features:
+            for data in feature.get_feature_packets():
+                self.handshake_to_send += self.v2_enc_packet(bytes([feature.header]) + data)
+        if all(feature.is_complete() for feature in self.negotiated_features):
+            self.tried_v2_handshake = True
 
     def initialize_v2_transport(self, ecdh_secret):
         """Sets the peer object with various BIP324 derived keys and ciphers."""
@@ -283,3 +439,47 @@ class EncryptedP2PState:
         length = LENGTH_FIELD_LEN + HEADER_LEN + self.contents_len + CHACHA20POLY1305_EXPANSION
         self.contents_len = -1
         return length, None if (header[0] & (1 << IGNORE_BIT_POS)) else plaintext[HEADER_LEN:]
+
+
+class TestFrameworkV2P2P(unittest.TestCase):
+    def test_negotiation_packet(self):
+        def parse(hex_contents):
+            return parse_negotiation_packet(bytes.fromhex(hex_contents))
+
+        # An empty negotiation packet is what BIP324 nodes send as version packet.
+        self.assertEqual(parse(""), {})
+        # Payloads can be empty.
+        self.assertEqual(parse("0101"), {1: b""})
+        self.assertEqual(parse("03f0aabb"), {240: b"\xaa\xbb"})
+        # Features are returned in order of appearance, whatever their header.
+        self.assertEqual(list(parse("02050a" "0100" "0103").items()), [(5, b"\x0a"), (0, b""), (3, b"")])
+        # Only the first occurrence of a header counts.
+        self.assertEqual(parse("0207aa" "0102" "0207bb" "0107"), {7: b"\xaa", 2: b""})
+        # The length covers the header, so it cannot be zero.
+        self.assertIsNone(parse("00"))
+        self.assertIsNone(parse("0101" "00"))
+        # The length cannot exceed what remains.
+        self.assertIsNone(parse("01"))
+        self.assertIsNone(parse("0201"))
+        self.assertIsNone(parse("0101" "0302aa"))
+        self.assertIsNone(parse("0101" "0201"))
+        # Truncated lengths.
+        self.assertIsNone(parse("fd"))
+        self.assertIsNone(parse("fdfd"))
+        self.assertIsNone(parse("fe000001"))
+        self.assertIsNone(parse("ff00000000010000"))
+        # Lengths have to be minimally encoded.
+        self.assertIsNone(parse("fd0100" "01"))
+        self.assertIsNone(parse("fdfc00" + "00" * 252))
+        self.assertIsNone(parse("feffff0000" + "00" * 65535))
+        self.assertIsNone(parse("ff0100000000000000" "01"))
+        # 252 is the largest length with a 1-byte encoding, 253 the smallest with a 3-byte one, and 65536 the
+        # smallest with a 5-byte one.
+        for length, encoded_length in [(252, "fc"), (253, "fdfd00"), (65536, "fe00000100")]:
+            features = [(9, bytes(length - 1))]
+            contents = ser_negotiation_packet(features)
+            self.assertEqual(contents.hex(), encoded_length + "09" + "00" * (length - 1))
+            self.assertEqual(list(parse_negotiation_packet(contents).items()), features)
+
+        features = [(240, b"\xaa\xbb"), (1, b""), (9, bytes(252))]
+        self.assertEqual(list(parse_negotiation_packet(ser_negotiation_packet(features)).items()), features)

@@ -304,6 +304,11 @@ class P2PConnection(asyncio.Protocol):
         if not is_mac_auth:
             raise ValueError("invalid v2 mac tag in handshake authentication")
         self.recvbuf = self.recvbuf[length:]
+        # an initiator that negotiates features only sends its version packet once it has received the
+        # responder's version packet. feature packets of negotiated features follow in both roles.
+        if self.v2_state.handshake_to_send:
+            self.send_raw_message(self.v2_state.handshake_to_send)
+            self.v2_state.handshake_to_send = b""
         if self.v2_state.tried_v2_handshake:
             # for v2 outbound connections, send version message immediately after v2 handshake
             if self.p2p_connected_to_node:
