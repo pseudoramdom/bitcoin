@@ -221,6 +221,10 @@ static RPCMethod getpeerinfo()
                                                               "best capture connection behaviors."},
                     {RPCResult::Type::STR, "transport_protocol_type", "Type of transport protocol: \n" + Join(TRANSPORT_TYPE_DOC, ",\n") + ".\n"},
                     {RPCResult::Type::STR, "session_id", "The session ID for this connection, or \"\" if there is none (\"v2\" transport protocol only).\n"},
+                    {RPCResult::Type::ARR, "transport_features", "The transport features negotiated for this connection (\"v2\" transport protocol only).",
+                    {
+                        {RPCResult::Type::NUM, "header", "The header that identifies the feature"},
+                    }},
                 }},
             }},
         },
@@ -331,6 +335,11 @@ static RPCMethod getpeerinfo()
         obj.pushKV("connection_type", ConnectionTypeAsString(stats.m_conn_type));
         obj.pushKV("transport_protocol_type", TransportTypeAsString(stats.m_transport_type));
         obj.pushKV("session_id", stats.m_session_id);
+        UniValue transport_features(UniValue::VARR);
+        for (const uint8_t header : stats.m_transport_features) {
+            transport_features.push_back(header);
+        }
+        obj.pushKV("transport_features", std::move(transport_features));
 
         ret.push_back(std::move(obj));
     }

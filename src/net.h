@@ -233,6 +233,8 @@ public:
     TransportProtocolType m_transport_type;
     /** BIP324 session id string in hex, if any. */
     std::string m_session_id;
+    /** The headers of the negotiated transport features. */
+    std::vector<uint8_t> m_transport_features;
 };
 
 
@@ -273,6 +275,8 @@ public:
     {
         TransportProtocolType transport_type;
         std::optional<uint256> session_id;
+        /** The headers of the negotiated transport features, in the order they were selected. */
+        std::vector<uint8_t> features;
     };
 
     /** Retrieve information about this transport. */

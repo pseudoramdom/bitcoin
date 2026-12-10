@@ -1464,6 +1464,12 @@ public:
         return !std::ranges::search(MakeByteSpan(m_received), m_cipher.GetReceiveGarbageTerminator()).empty();
     }
 
+    /** Test whether the transport reports the specified features as negotiated. */
+    void CompareFeatures(const std::vector<uint8_t>& headers) const
+    {
+        BOOST_CHECK(m_transport.GetInfo().features == headers);
+    }
+
     /** Whether the transport reports that its handshake is complete. */
     bool HandshakeComplete() const
     {
@@ -1879,6 +1885,7 @@ BOOST_AUTO_TEST_CASE(v2transport_features_test)
         BOOST_REQUIRE(ret);
         BOOST_REQUIRE(ret->empty());
         check_messages(tester);
+        tester.CompareFeatures({});
     }
 
     // A responder whose peer selects features without feature packets, in an order of its own.
@@ -1891,12 +1898,14 @@ BOOST_AUTO_TEST_CASE(v2transport_features_test)
         BOOST_REQUIRE(ret);
         BOOST_CHECK(tester.ReceivedNothingElse());
         BOOST_CHECK(!tester.HandshakeComplete());
+        tester.CompareFeatures({});
         tester.SendVersion(Features{{243, {}}, {244, {}}, {240, SELECTED}});
         ret = tester.Interact();
         BOOST_REQUIRE(ret);
         BOOST_REQUIRE(ret->empty());
         tester.ReceiveMessage("foobar", {});
         check_messages(tester);
+        tester.CompareFeatures({243, 244, 240});
     }
 
     // A responder whose peer selects a feature with feature packets.
@@ -1914,6 +1923,7 @@ BOOST_AUTO_TEST_CASE(v2transport_features_test)
         tester.ReceiveFeaturePacket(241, 0);
         BOOST_CHECK(tester.ReceivedNothingElse());
         BOOST_CHECK(!tester.HandshakeComplete());
+        tester.CompareFeatures({});
         tester.SendPacket(m_rng.randbytes<uint8_t>(m_rng.randrange(100)), /*aad=*/{}, /*ignore=*/true);
         tester.SendFeaturePacket(241, 1);
         ret = tester.Interact();
@@ -1992,6 +2002,7 @@ BOOST_AUTO_TEST_CASE(v2transport_features_test)
         tester.ReceiveFeaturePacket(241, 1);
         tester.ReceiveMessage("foobar", {});
         check_messages(tester);
+        tester.CompareFeatures({243, 240, 241});
     }
 
     // An initiator sends an empty version packet when it selects nothing: because nothing is
@@ -2090,6 +2101,7 @@ BOOST_AUTO_TEST_CASE(v2transport_features_test)
         if (initiator) tester.ReceiveFeaturePacket(246, 3);
         tester.ReceiveMessage("foobar", {});
         check_messages(tester);
+        tester.CompareFeatures({245, 246});
     }
 }
 

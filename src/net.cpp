@@ -669,6 +669,7 @@ void CNode::CopyStats(CNodeStats& stats)
         Transport::Info info = m_transport->GetInfo();
         stats.m_transport_type = info.transport_type;
         if (info.session_id) stats.m_session_id = HexStr(*info.session_id);
+        stats.m_transport_features = std::move(info.features);
     }
     X(m_permission_flags);
 
@@ -1844,6 +1845,7 @@ Transport::Info V2Transport::GetInfo() const noexcept
     if (m_recv_state == RecvState::APP || m_recv_state == RecvState::APP_READY) {
         info.transport_type = TransportProtocolType::V2;
         info.session_id = uint256(MakeUCharSpan(m_cipher.GetSessionID()));
+        for (const auto& feature : m_features) info.features.push_back(feature->Header());
     } else {
         info.transport_type = TransportProtocolType::DETECTING;
     }
