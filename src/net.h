@@ -729,6 +729,8 @@ struct CNodeOptions
     bool prefer_evict = false;
     size_t recv_flood_size{DEFAULT_MAXRECEIVEBUFFER * 1000};
     bool use_v2transport = false;
+    /** Headers of the dummy transport features to negotiate, if v2 transport is used. */
+    std::vector<uint8_t> dummy_transport_features = {};
 };
 
 /** Information about a peer */
@@ -1168,6 +1170,7 @@ public:
         bool whitelist_forcerelay = DEFAULT_WHITELISTFORCERELAY;
         bool whitelist_relay = DEFAULT_WHITELISTRELAY;
         bool m_capture_messages = false;
+        std::vector<uint8_t> m_dummy_transport_features;
     };
 
     void Init(const Options& connOptions) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex, !m_total_bytes_sent_mutex)
@@ -1207,6 +1210,7 @@ public:
         whitelist_forcerelay = connOptions.whitelist_forcerelay;
         whitelist_relay = connOptions.whitelist_relay;
         m_capture_messages = connOptions.m_capture_messages;
+        m_dummy_transport_features = connOptions.m_dummy_transport_features;
     }
 
     // test only
@@ -1861,6 +1865,9 @@ private:
      * flag for whether messages are captured
      */
     bool m_capture_messages{false};
+
+    /** Headers of the dummy transport features to negotiate on v2 connections. */
+    std::vector<uint8_t> m_dummy_transport_features;
 
     /**
      * Mutex protecting m_unused_i2p_sessions.

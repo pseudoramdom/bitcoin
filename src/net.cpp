@@ -17,6 +17,7 @@
 #include <consensus/consensus.h>
 #include <crypto/common.h>
 #include <crypto/hex_base.h>
+#include <dummy_transport_features.h>
 #include <i2p.h>
 #include <key.h>
 #include <logging.h>
@@ -565,6 +566,7 @@ CNode* CConnman::ConnectNode(CAddress addrConnect,
                                     .i2p_sam_session = std::move(i2p_transient_session),
                                     .recv_flood_size = nReceiveFloodSize,
                                     .use_v2transport = use_v2transport,
+                                    .dummy_transport_features = m_dummy_transport_features,
                                 });
         pnode->AddRef();
 
@@ -2124,6 +2126,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
                                  .prefer_evict = discouraged,
                                  .recv_flood_size = nReceiveFloodSize,
                                  .use_v2transport = use_v2transport,
+                                 .dummy_transport_features = m_dummy_transport_features,
                              });
     pnode->AddRef();
     m_msgproc->InitializeNode(*pnode, local_services);
@@ -4371,10 +4374,10 @@ ServiceFlags CConnman::GetLocalServices() const
     return m_local_services;
 }
 
-static util::NotNullUniquePtr<Transport> MakeTransport(NodeId id, bool use_v2transport, bool inbound) noexcept
+static util::NotNullUniquePtr<Transport> MakeTransport(NodeId id, bool use_v2transport, bool inbound, std::span<const uint8_t> dummy_transport_features) noexcept
 {
     if (use_v2transport) {
-        return util::MakeNotNullUnique<V2Transport>(id, /*initiating=*/!inbound);
+        return util::MakeNotNullUnique<V2Transport>(id, /*initiating=*/!inbound, MakeDummyTransportFeatures(dummy_transport_features));
     } else {
         return util::MakeNotNullUnique<V1Transport>(id);
     }
@@ -4391,7 +4394,7 @@ CNode::CNode(NodeId idIn,
              bool inbound_onion,
              uint64_t network_key,
              CNodeOptions&& node_opts)
-    : m_transport{MakeTransport(idIn, node_opts.use_v2transport, conn_type_in == ConnectionType::INBOUND)},
+    : m_transport{MakeTransport(idIn, node_opts.use_v2transport, conn_type_in == ConnectionType::INBOUND, node_opts.dummy_transport_features)},
       m_permission_flags{node_opts.permission_flags},
       m_sock{sock},
       m_connected{NodeClock::now()},
