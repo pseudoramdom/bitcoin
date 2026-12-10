@@ -1020,6 +1020,26 @@ void V2Transport::StartSendingHandshake() noexcept
     // We cannot wipe m_send_garbage as it will still be used as AAD later in the handshake.
 }
 
+void V2Transport::SendVersionPacket(std::span<const std::byte> contents) noexcept
+{
+    AssertLockHeld(m_send_mutex);
+    // Append the garbage terminator to the send buffer.
+    m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
+    std::copy(m_cipher.GetSendGarbageTerminator().begin(),
+              m_cipher.GetSendGarbageTerminator().end(),
+              MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::GARBAGE_TERMINATOR_LEN).begin());
+
+    // Construct version packet in the send buffer, with the sent garbage data as AAD.
+    m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::EXPANSION + contents.size());
+    m_cipher.Encrypt(
+        /*contents=*/contents,
+        /*aad=*/MakeByteSpan(m_send_garbage),
+        /*ignore=*/false,
+        /*output=*/MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::EXPANSION + contents.size()));
+    // We no longer need the garbage.
+    ClearShrink(m_send_garbage);
+}
+
 V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept
     : m_cipher{key, ent32},
       m_initiating{initiating},
@@ -1178,21 +1198,7 @@ bool V2Transport::ProcessReceivedKeyBytes() noexcept
         // Switch sender state to READY.
         SetSendState(SendState::READY);
 
-        // Append the garbage terminator to the send buffer.
-        m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
-        std::copy(m_cipher.GetSendGarbageTerminator().begin(),
-                  m_cipher.GetSendGarbageTerminator().end(),
-                  MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::GARBAGE_TERMINATOR_LEN).begin());
-
-        // Construct version packet in the send buffer, with the sent garbage data as AAD.
-        m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::EXPANSION + VERSION_CONTENTS.size());
-        m_cipher.Encrypt(
-            /*contents=*/VERSION_CONTENTS,
-            /*aad=*/MakeByteSpan(m_send_garbage),
-            /*ignore=*/false,
-            /*output=*/MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::EXPANSION + VERSION_CONTENTS.size()));
-        // We no longer need the garbage.
-        ClearShrink(m_send_garbage);
+        SendVersionPacket(VERSION_CONTENTS);
     } else {
         // We still have to receive more key bytes.
     }
