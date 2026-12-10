@@ -22,6 +22,7 @@
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
+#include <transport_features.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
@@ -33,6 +34,8 @@
 #include <ios>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 
 using namespace std::literals;
@@ -1095,6 +1098,85 @@ CKey GenerateRandomTestKey(FastRandomContext& rng) noexcept
     return key;
 }
 
+/** Configuration of a TestFeature. */
+struct TestFeatureOptions {
+    uint8_t header;
+    /** The payload the responder advertises the feature with. */
+    std::vector<uint8_t> advertisement{};
+    /** Whether the initiator selects the feature when it is advertised. */
+    bool select{true};
+    /** The number of feature packets the feature exchanges. */
+    uint8_t packets{0};
+    /** The headers of the features this one is incompatible with. */
+    std::vector<uint8_t> incompatible{};
+    /** If set, incremented whenever the feature is asked for a feature packet. */
+    int* polls{nullptr};
+};
+
+/** A transport feature for tests.
+ *
+ * It is selected with the payload it was advertised with, reversed. Its feature packets are sent
+ * in turns, starting with the responder, and each holds a single byte: its index.
+ */
+class TestFeature final : public TransportFeature
+{
+    const TestFeatureOptions m_opts;
+    const bool m_initiator;
+    /** The index of the next feature packet to send or receive. */
+    uint8_t m_next{0};
+
+    bool IsOurTurn() const noexcept { return m_next < m_opts.packets && (m_next % 2 == 1) == m_initiator; }
+
+public:
+    TestFeature(TestFeatureOptions opts, bool initiator) : m_opts{std::move(opts)}, m_initiator{initiator} {}
+
+    uint8_t Header() const noexcept override { return m_opts.header; }
+
+    bool IsIncompatibleWith(uint8_t header) const noexcept override
+    {
+        return std::ranges::find(m_opts.incompatible, header) != m_opts.incompatible.end();
+    }
+
+    std::vector<uint8_t> GetAdvertisement() noexcept override { return m_opts.advertisement; }
+
+    std::optional<std::vector<uint8_t>> ProcessAdvertisement(std::span<const uint8_t> payload) noexcept override
+    {
+        if (!m_opts.select) return std::nullopt;
+        return std::vector<uint8_t>(payload.rbegin(), payload.rend());
+    }
+
+    bool ProcessSelection(std::span<const uint8_t> payload) noexcept override
+    {
+        return std::ranges::equal(payload, m_opts.advertisement | std::views::reverse);
+    }
+
+    std::optional<std::vector<uint8_t>> TakeFeaturePacket() noexcept override
+    {
+        if (m_opts.polls) ++*m_opts.polls;
+        if (!IsOurTurn()) return std::nullopt;
+        return std::vector<uint8_t>{m_next++};
+    }
+
+    bool ProcessFeaturePacket(std::span<const uint8_t> data) noexcept override
+    {
+        if (m_next == m_opts.packets || IsOurTurn()) return false;
+        if (data.size() != 1 || data[0] != m_next) return false;
+        ++m_next;
+        return true;
+    }
+
+    bool IsComplete() const noexcept override { return m_next == m_opts.packets; }
+};
+
+std::vector<std::unique_ptr<TransportFeature>> MakeTestFeatures(bool initiator, std::vector<TestFeatureOptions> options)
+{
+    std::vector<std::unique_ptr<TransportFeature>> features;
+    for (auto& opts : options) {
+        features.push_back(std::make_unique<TestFeature>(std::move(opts), initiator));
+    }
+    return features;
+}
+
 /** A class for scenario-based tests of V2Transport
  *
  * Each V2TransportTester encapsulates a V2Transport (the one being tested), and can be told to
@@ -1118,10 +1200,11 @@ class V2TransportTester
     bool m_sent_aad{false};
 
 public:
-    /** Construct a tester object. test_initiator: whether the tested transport is initiator. */
-    explicit V2TransportTester(FastRandomContext& rng, bool test_initiator)
+    /** Construct a tester object. test_initiator: whether the tested transport is initiator.
+     *  features: the options of the test features the tested transport negotiates. */
+    explicit V2TransportTester(FastRandomContext& rng, bool test_initiator, std::vector<TestFeatureOptions> features = {})
         : m_rng{rng},
-          m_transport{0, test_initiator},
+          m_transport{0, test_initiator, MakeTestFeatures(test_initiator, std::move(features))},
           m_cipher{GenerateRandomTestKey(m_rng), MakeByteSpan(m_rng.rand256())},
           m_test_initiator(test_initiator) {}
 
@@ -1342,13 +1425,49 @@ public:
     }
 
     /** Expect version packet to have been received, and process it (only after ReceiveKey). */
-    void ReceiveVersion()
+    void ReceiveVersion(std::span<const TransportFeatureData> features = {})
     {
         auto contents = ReceivePacket(/*aad=*/MakeByteSpan(m_recv_garbage));
         // Version packets from real BIP324 peers are expected to be empty, despite the fact that
         // this class supports *sending* non-empty version packets (to test that BIP324 peers
-        // correctly ignore version packet contents).
-        BOOST_CHECK(contents.empty());
+        // correctly ignore version packet contents). Peers that negotiate features send them in
+        // the version packet.
+        BOOST_CHECK(contents == EncodeNegotiationPacket(features));
+    }
+
+    /** Schedule version packet with specified features to be sent to the transport (only after
+     *  ReceiveKey). */
+    void SendVersion(std::span<const TransportFeatureData> features)
+    {
+        SendVersion(EncodeNegotiationPacket(features));
+    }
+
+    /** Schedule a feature packet to be sent to the transport (only after ReceiveKey). */
+    void SendFeaturePacket(uint8_t header, uint8_t index)
+    {
+        SendPacket(std::vector<uint8_t>{header, index});
+    }
+
+    /** Expect a feature packet to have been received (only after ReceiveKey). */
+    void ReceiveFeaturePacket(uint8_t header, uint8_t index)
+    {
+        BOOST_CHECK(ReceivePacket() == (std::vector<uint8_t>{header, index}));
+    }
+
+    /** Whether everything received from the transport has been processed. */
+    bool ReceivedNothingElse() const { return m_received.empty(); }
+
+    /** Whether our garbage terminator is among the bytes received from the transport, which
+     *  begin with its garbage (only after ReceiveKey). */
+    bool ReceivedGarbageTerm() const
+    {
+        return !std::ranges::search(MakeByteSpan(m_received), m_cipher.GetReceiveGarbageTerminator()).empty();
+    }
+
+    /** Whether the transport reports that its handshake is complete. */
+    bool HandshakeComplete() const
+    {
+        return m_transport.GetInfo().transport_type == TransportProtocolType::V2;
     }
 
     /** Expect application packet to have been received, with specified short id and payload.
@@ -1674,6 +1793,303 @@ BOOST_AUTO_TEST_CASE(v2transport_test)
         tester.SendV1Version(CChainParams::Main()->MessageStart());
         auto ret = tester.Interact();
         BOOST_CHECK(!ret);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(v2transport_features_test)
+{
+    /** A feature with a payload and no feature packets. */
+    const TestFeatureOptions PAYLOAD{.header = 240, .advertisement = {0xa1, 0xa2, 0xa3}};
+    /** A feature with two feature packets, one in each direction. */
+    const TestFeatureOptions PACKETS{.header = 241, .packets = 2};
+    /** Two features that are mutually incompatible. */
+    const TestFeatureOptions EITHER{.header = 242, .incompatible = {243}};
+    const TestFeatureOptions OR{.header = 243};
+    /** A feature that is supported, but not selected. */
+    const TestFeatureOptions DECLINED{.header = 244, .select = false};
+    /** The payload PAYLOAD is selected with. */
+    const std::vector<uint8_t> SELECTED{0xa3, 0xa2, 0xa1};
+
+    using Features = std::vector<TransportFeatureData>;
+
+    /** Have a tester of a responder go through the handshake up to sending its selection, and
+     *  check the advertisement it receives. */
+    auto start_responder = [&](V2TransportTester& tester, const Features& advertisement) {
+        tester.SendKey();
+        tester.SendGarbage();
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveKey();
+        tester.ReceiveGarbage();
+        tester.ReceiveVersion(advertisement);
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        tester.SendGarbageTerm();
+    };
+
+    /** Have a tester of an initiator go through the handshake up to sending its advertisement, as
+     *  a responder that does not send its version packet before it has received the initiator's
+     *  garbage terminator. Check that the initiator sends its garbage terminator without waiting
+     *  for anything but the key, and holds back only its version packet. */
+    auto start_initiator = [&](V2TransportTester& tester) {
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.SendKey();
+        tester.SendGarbage();
+        tester.ReceiveKey();
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        BOOST_REQUIRE(tester.ReceivedGarbageTerm());
+        tester.ReceiveGarbage();
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        tester.SendGarbageTerm();
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        BOOST_CHECK(tester.ReceivedNothingElse());
+    };
+
+    /** Check that messages can be sent in both directions. */
+    auto check_messages = [&](V2TransportTester& tester) {
+        BOOST_CHECK(tester.HandshakeComplete());
+        tester.CompareSessionIDs();
+        auto msg_data = m_rng.randbytes<uint8_t>(m_rng.randrange(1000));
+        tester.SendMessage(uint8_t(19), msg_data); // pong short id
+        tester.AddMessage("barfoo", {});
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->size() == 1);
+        BOOST_REQUIRE((*ret)[0]);
+        BOOST_CHECK((*ret)[0]->m_type == "pong");
+        BOOST_CHECK(std::ranges::equal((*ret)[0]->m_recv, MakeByteSpan(msg_data)));
+        tester.ReceiveMessage("barfoo", {});
+        BOOST_CHECK(tester.ReceivedNothingElse());
+    };
+
+    const Features ADVERTISEMENT{{240, {0xa1, 0xa2, 0xa3}}, {241, {}}, {242, {}}, {243, {}}, {244, {}}};
+
+    // A responder whose peer selects nothing, as BIP324 peers do, negotiates nothing.
+    {
+        V2TransportTester tester(m_rng, false, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_responder(tester, ADVERTISEMENT);
+        tester.SendVersion();
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        check_messages(tester);
+    }
+
+    // A responder whose peer selects features without feature packets, in an order of its own.
+    {
+        V2TransportTester tester(m_rng, false, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_responder(tester, ADVERTISEMENT);
+        // No message is sent before the selection is received.
+        tester.AddMessage("foobar", {});
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK(!tester.HandshakeComplete());
+        tester.SendVersion(Features{{243, {}}, {244, {}}, {240, SELECTED}});
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveMessage("foobar", {});
+        check_messages(tester);
+    }
+
+    // A responder whose peer selects a feature with feature packets.
+    {
+        V2TransportTester tester(m_rng, false, {PAYLOAD, PACKETS});
+        start_responder(tester, Features{{240, {0xa1, 0xa2, 0xa3}}, {241, {}}});
+        tester.AddMessage("foobar", {});
+        // Decoys can be sent before the version packet and between feature packets.
+        tester.SendVersion(m_rng.randbytes<uint8_t>(m_rng.randrange(100)), /*vers_ignore=*/true);
+        tester.SendVersion(Features{{241, {}}, {240, SELECTED}});
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        // The responder sends the first feature packet, and waits for the second.
+        tester.ReceiveFeaturePacket(241, 0);
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK(!tester.HandshakeComplete());
+        tester.SendPacket(m_rng.randbytes<uint8_t>(m_rng.randrange(100)), /*aad=*/{}, /*ignore=*/true);
+        tester.SendFeaturePacket(241, 1);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveMessage("foobar", {});
+        check_messages(tester);
+    }
+
+    // Selections that a responder cannot proceed from.
+    for (const auto& selection : {
+             Features{{245, {}}},                            // not advertised
+             Features{{240, SELECTED}, {0, {}}},             // reserved, so not advertised
+             Features{{240, {0xa1, 0xa2, 0xa3}}},            // cannot be performed with this payload
+             Features{{240, SELECTED}, {242, {}}, {243, {}}} // mutually incompatible
+         }) {
+        V2TransportTester tester(m_rng, false, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_responder(tester, ADVERTISEMENT);
+        tester.SendVersion(selection);
+        BOOST_CHECK(!tester.Interact());
+    }
+    // The same holds for a selection that cannot be parsed.
+    {
+        V2TransportTester tester(m_rng, false, {PAYLOAD});
+        start_responder(tester, Features{{240, {0xa1, 0xa2, 0xa3}}});
+        tester.SendVersion(std::vector<uint8_t>{0x04, 240, 0xa3, 0xa2});
+        BOOST_CHECK(!tester.Interact());
+    }
+
+    // Packets that a responder does not expect while a feature is incomplete.
+    for (const auto& packet : {
+             std::vector<uint8_t>{},       // empty
+             std::vector<uint8_t>{240, 1}, // negotiated, but without feature packets
+             std::vector<uint8_t>{244, 1}, // not negotiated
+             std::vector<uint8_t>{241, 0}, // not the feature packet that is next
+             std::vector<uint8_t>{241},    // not valid for the feature
+             std::vector<uint8_t>{19},     // a message
+         }) {
+        V2TransportTester tester(m_rng, false, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_responder(tester, ADVERTISEMENT);
+        tester.SendVersion(Features{{240, SELECTED}, {241, {}}});
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        tester.ReceiveFeaturePacket(241, 0);
+        tester.SendPacket(packet);
+        BOOST_CHECK(!tester.Interact());
+    }
+
+    // An initiator selects the features it supports in the order they are advertised, skipping
+    // those that are incompatible with an earlier one, and ignoring what it does not support.
+    {
+        V2TransportTester tester(m_rng, true, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_initiator(tester);
+        tester.AddMessage("foobar", {});
+        tester.SendVersion(m_rng.randbytes<uint8_t>(m_rng.randrange(100)), /*vers_ignore=*/true);
+        tester.SendVersion(Features{
+            {0, {0x01}},
+            {243, {}},
+            {250, m_rng.randbytes<uint8_t>(1000)},
+            {242, {}},
+            {244, {}},
+            {240, {0x01, 0x02}},
+            {241, {}},
+        });
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveVersion(Features{{243, {}}, {240, {0x02, 0x01}}, {241, {}}});
+        // The initiator waits for the first feature packet, and sends the second.
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK(!tester.HandshakeComplete());
+        tester.SendFeaturePacket(241, 0);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveFeaturePacket(241, 1);
+        tester.ReceiveMessage("foobar", {});
+        check_messages(tester);
+    }
+
+    // An initiator sends an empty version packet when it selects nothing: because nothing is
+    // advertised, as with BIP324 peers, or because it supports or selects none of what is.
+    for (const auto& advertisement : {Features{}, Features{{250, {0x01}}, {244, {}}}}) {
+        V2TransportTester tester(m_rng, true, {PAYLOAD, PACKETS, EITHER, OR, DECLINED});
+        start_initiator(tester);
+        tester.SendVersion(advertisement);
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveVersion();
+        check_messages(tester);
+    }
+
+    // An initiator disconnects when it cannot parse the advertisement.
+    {
+        V2TransportTester tester(m_rng, true, {PAYLOAD});
+        start_initiator(tester);
+        tester.SendVersion(std::vector<uint8_t>{0x01, 240, 0x00});
+        BOOST_CHECK(!tester.Interact());
+    }
+
+    // The contents of a negotiation packet are limited in size.
+    for (bool too_large : {false, true}) {
+        // One byte for the header, and 5 for the length.
+        const size_t payload_len{MAX_NEGOTIATION_PACKET_CONTENTS_LEN - 6 + too_large};
+        V2TransportTester tester(m_rng, true, {PAYLOAD});
+        start_initiator(tester);
+        tester.SendVersion(Features{{250, std::vector<uint8_t>(payload_len)}});
+        auto ret = tester.Interact();
+        BOOST_CHECK_EQUAL(ret.has_value(), !too_large);
+    }
+
+    // Two features exchange their feature packets independently, in an order the peer chooses.
+    // Only the feature a packet is for is asked for further packets, and no message is sent
+    // before both are complete.
+    for (bool initiator : {false, true}) {
+        int polls_two{0};
+        int polls_four{0};
+        const Features FEATURES{{245, {}}, {246, {}}};
+        V2TransportTester tester(m_rng, initiator, {
+            {.header = 245, .packets = 2, .polls = &polls_two},
+            {.header = 246, .packets = 4, .polls = &polls_four},
+        });
+        if (initiator) {
+            start_initiator(tester);
+        } else {
+            start_responder(tester, FEATURES);
+        }
+        tester.AddMessage("foobar", {});
+        tester.SendVersion(FEATURES);
+        auto ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        // Feature packets are sent in turns, starting with the responder.
+        uint8_t next{0};
+        if (initiator) {
+            tester.ReceiveVersion(FEATURES);
+        } else {
+            tester.ReceiveFeaturePacket(245, 0);
+            tester.ReceiveFeaturePacket(246, 0);
+            next = 1;
+        }
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK(polls_two > 0 && polls_four > 0);
+
+        // A packet for the second feature, which is answered.
+        int polls{polls_two};
+        tester.SendFeaturePacket(246, next);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        tester.ReceiveFeaturePacket(246, next + 1);
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK_EQUAL(polls_two, polls);
+
+        // The first feature is completed, while the second is not.
+        polls = polls_four;
+        tester.SendFeaturePacket(245, next);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        if (initiator) tester.ReceiveFeaturePacket(245, 1);
+        BOOST_CHECK(tester.ReceivedNothingElse());
+        BOOST_CHECK_EQUAL(polls_four, polls);
+        BOOST_CHECK(!tester.HandshakeComplete());
+
+        // The second feature is completed.
+        polls = polls_two;
+        tester.SendFeaturePacket(246, next + 2);
+        ret = tester.Interact();
+        BOOST_REQUIRE(ret);
+        BOOST_REQUIRE(ret->empty());
+        BOOST_CHECK_EQUAL(polls_two, polls);
+        if (initiator) tester.ReceiveFeaturePacket(246, 3);
+        tester.ReceiveMessage("foobar", {});
+        check_messages(tester);
     }
 }
 

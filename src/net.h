@@ -21,6 +21,7 @@
 #include <semaphore_grant.h>
 #include <streams.h>
 #include <sync.h>
+#include <transport_features.h>
 #include <uint256.h>
 #include <util/check.h>
 #include <util/not_null.h>
@@ -483,11 +484,12 @@ private:
      *
      *   start(responder)
      *        |
-     *        |  start(initiator)                           /---------\
-     *        |          |                                  |         |
-     *        v          v                                  v         |
-     *  KEY_MAYBE_V1 -> KEY -> GARB_GARBTERM -> VERSION -> APP -> APP_READY
-     *        |
+     *        |  start(initiator)                                      /---------\
+     *        |          |                                             |         |
+     *        v          v                                             v         |
+     *  KEY_MAYBE_V1 -> KEY -> GARB_GARBTERM -> VERSION -> FEATURE -> APP -> APP_READY
+     *        |                                    |                   ^
+     *        |                                    \-------------------/
      *        \-------> V1
      */
     enum class RecvState : uint8_t {
@@ -519,9 +521,20 @@ private:
          * first received packet in this state (whether it's a decoy or not) is expected to
          * authenticate the garbage received during the GARB_GARBTERM state as associated
          * authenticated data (AAD). The first non-decoy packet in this state is interpreted as
-         * version negotiation (currently, that means ignoring the contents, but it can be used for
-         * negotiating future extensions), and afterwards the state becomes APP. */
+         * version negotiation. Without features of our own, that means ignoring the contents.
+         * Otherwise it is a negotiation packet: the advertisement of the responder's features if
+         * we are the initiator, or the initiator's selection from the features we advertised if we
+         * are the responder. Afterwards the state becomes FEATURE if a negotiated feature has
+         * feature packets left to send or receive, and APP otherwise. */
         VERSION,
+
+        /** Feature packet.
+         *
+         * A packet is received, and decrypted/verified. Every non-decoy packet in this state is a
+         * feature packet: its contents start with the header of a negotiated feature, which
+         * processes the rest. The connection aborts on any other packet. When every negotiated
+         * feature is complete, the state becomes APP. */
+        FEATURE,
 
         /** Application packet.
          *
@@ -551,8 +564,9 @@ private:
      *      |      start(initiator)
      *      |            |
      *      v            v
-     *  MAYBE_V1 -> AWAITING_KEY -> READY
-     *      |
+     *  MAYBE_V1 -> AWAITING_KEY -> NEGOTIATING -> READY
+     *      |            |                           ^
+     *      |            \---------------------------/
      *      \-----> V1
      */
     enum class SendState : uint8_t {
@@ -568,15 +582,25 @@ private:
          *
          * This is the initial state for initiators. The public key and garbage is sent out. When
          * the receiver receives the other side's public key and transitions to GARB_GARBTERM, the
-         * sender state becomes READY. */
+         * sender state becomes READY, or NEGOTIATING if we have features to negotiate. */
         AWAITING_KEY,
+
+        /** Negotiating features.
+         *
+         * In this state, the ciphers are initialized, but messages cannot be sent yet. The garbage
+         * terminator is appended to the send buffer when this state is entered, and for a
+         * responder so is its version packet, which advertises its features. An initiator only
+         * appends its version packet once the receiver has received the advertisement to select
+         * from. Feature packets of negotiated features are appended as the receiver processes
+         * packets. When every negotiated feature is complete, the sender state becomes READY. */
+        NEGOTIATING,
 
         /** Normal sending state.
          *
          * In this state, the ciphers are initialized, so packets can be sent. When this state is
-         * entered, the garbage terminator and version packet are appended to the send buffer (in
-         * addition to the key and garbage which may still be there). In this state a message can be
-         * provided if the send buffer is empty. */
+         * entered from AWAITING_KEY, the garbage terminator and version packet are appended to the
+         * send buffer (in addition to the key and garbage which may still be there). In this state
+         * a message can be provided if the send buffer is empty. */
         READY,
 
         /** This transport is using v1 fallback.
@@ -596,7 +620,7 @@ private:
 
     /** Lock for receiver-side fields. */
     mutable Mutex m_recv_mutex ACQUIRED_BEFORE(m_send_mutex);
-    /** In {VERSION, APP}, the decrypted packet length, if m_recv_buffer.size() >=
+    /** In {VERSION, FEATURE, APP}, the decrypted packet length, if m_recv_buffer.size() >=
      *  BIP324Cipher::LENGTH_LEN. Unspecified otherwise. */
     uint32_t m_recv_len GUARDED_BY(m_recv_mutex) {0};
     /** Receive buffer; meaning is determined by m_recv_state. */
@@ -607,6 +631,9 @@ private:
     std::vector<uint8_t> m_recv_decode_buffer GUARDED_BY(m_recv_mutex);
     /** Current receiver state. */
     RecvState m_recv_state GUARDED_BY(m_recv_mutex);
+    /** The features we support, until the version packet is received. From then on, the features
+     *  that were negotiated, in the order they were selected. */
+    std::vector<std::unique_ptr<TransportFeature>> m_features GUARDED_BY(m_recv_mutex);
 
     /** Lock for sending-side fields. If both sending and receiving fields are accessed,
      *  m_recv_mutex must be acquired before m_send_mutex. */
@@ -615,7 +642,8 @@ private:
     std::vector<uint8_t> m_send_buffer GUARDED_BY(m_send_mutex);
     /** How many bytes from the send buffer have been sent so far. */
     uint32_t m_send_pos GUARDED_BY(m_send_mutex) {0};
-    /** The garbage sent, or to be sent (MAYBE_V1 and AWAITING_KEY state only). */
+    /** The garbage sent, or to be sent (MAYBE_V1 and AWAITING_KEY state, and NEGOTIATING state
+     *  until the version packet is sent). */
     std::vector<uint8_t> m_send_garbage GUARDED_BY(m_send_mutex);
     /** Type of the message being sent. */
     std::string m_send_type GUARDED_BY(m_send_mutex);
@@ -634,7 +662,9 @@ private:
     size_t GetMaxBytesToProcess() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
     /** Put our public key + garbage in the send buffer. */
     void StartSendingHandshake() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
-    /** Put our garbage terminator + version packet in the send buffer. */
+    /** Put our garbage terminator in the send buffer. */
+    void SendGarbageTerminator() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
+    /** Put our version packet in the send buffer (only after SendGarbageTerminator). */
     void SendVersionPacket(std::span<const std::byte> contents) noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
     /** Process bytes in m_recv_buffer, while in KEY_MAYBE_V1 state. */
     void ProcessReceivedMaybeV1Bytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
@@ -642,8 +672,19 @@ private:
     bool ProcessReceivedKeyBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
     /** Process bytes in m_recv_buffer, while in GARB_GARBTERM state. */
     bool ProcessReceivedGarbageBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
-    /** Process bytes in m_recv_buffer, while in VERSION/APP state. */
-    bool ProcessReceivedPacketBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex);
+    /** Put a feature packet in the send buffer. */
+    void SendFeaturePacket(uint8_t header, std::span<const uint8_t> data) noexcept EXCLUSIVE_LOCKS_REQUIRED(m_send_mutex);
+    /** Process bytes in m_recv_buffer, while in VERSION/FEATURE/APP state. */
+    bool ProcessReceivedPacketBytes() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
+    /** Process the version packet in m_recv_decode_buffer, while in VERSION state. */
+    bool ProcessReceivedVersionPacket() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
+    /** Process the feature packet in m_recv_decode_buffer, while in FEATURE state. */
+    bool ProcessReceivedFeaturePacket() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, !m_send_mutex);
+    /** Put the feature packets that a negotiated feature has ready in the send buffer. */
+    void QueueFeaturePackets(TransportFeature& feature) noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, m_send_mutex);
+    /** Move on to exchanging messages if every negotiated feature is complete, and to exchanging
+     *  feature packets otherwise (only in VERSION and FEATURE state). */
+    void UpdateNegotiationState() noexcept EXCLUSIVE_LOCKS_REQUIRED(m_recv_mutex, m_send_mutex);
 
 public:
     static constexpr uint32_t MAX_GARBAGE_LEN = 4095;
@@ -652,11 +693,13 @@ public:
      *
      * @param[in] nodeid      the node's NodeId (only for debug log output).
      * @param[in] initiating  whether we are the initiator side.
+     * @param[in] features    the features to negotiate, most preferred first among those that
+     *                        are mutually incompatible.
      */
-    V2Transport(NodeId nodeid, bool initiating) noexcept;
+    V2Transport(NodeId nodeid, bool initiating, std::vector<std::unique_ptr<TransportFeature>> features = {}) noexcept;
 
     /** Construct a V2 transport with specified keys and garbage (test use only). */
-    V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept;
+    V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::span<const std::byte> ent32, std::vector<uint8_t> garbage, std::vector<std::unique_ptr<TransportFeature>> features = {}) noexcept;
 
     // Receive side functions.
     bool ReceivedMessageComplete() const noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex);

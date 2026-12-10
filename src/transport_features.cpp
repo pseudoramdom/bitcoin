@@ -12,6 +12,9 @@
 #include <ios>
 #include <utility>
 
+// One feature per header other than the reserved one, each with the largest payload we send.
+static_assert(255 * (GetSizeOfCompactSize(1 + MAX_NEGOTIATION_PAYLOAD_LEN) + 1 + MAX_NEGOTIATION_PAYLOAD_LEN) <= MAX_NEGOTIATION_PACKET_CONTENTS_LEN);
+
 std::optional<std::vector<TransportFeatureData>> ParseNegotiationPacket(std::span<const uint8_t> contents) noexcept
 {
     std::vector<TransportFeatureData> features;

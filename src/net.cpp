@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <compare>
 #include <cstdint>
 #include <cstring>
@@ -1006,6 +1007,31 @@ std::vector<uint8_t> GenerateRandomGarbage() noexcept
     return ret;
 }
 
+/** Find the feature with the given header. */
+TransportFeature* FindFeature(const std::vector<std::unique_ptr<TransportFeature>>& features, uint8_t header) noexcept
+{
+    const auto it{std::ranges::find(features, header, &TransportFeature::Header)};
+    return it == features.end() ? nullptr : it->get();
+}
+
+/** Take the feature with the given header out of the given features. */
+std::unique_ptr<TransportFeature> TakeFeature(std::vector<std::unique_ptr<TransportFeature>>& features, uint8_t header) noexcept
+{
+    const auto it{std::ranges::find(features, header, &TransportFeature::Header)};
+    if (it == features.end()) return nullptr;
+    auto feature{std::move(*it)};
+    features.erase(it);
+    return feature;
+}
+
+/** Whether a feature cannot be negotiated together with any of the given features. */
+bool IsIncompatibleWithAny(const TransportFeature& feature, const std::vector<std::unique_ptr<TransportFeature>>& others) noexcept
+{
+    return std::ranges::any_of(others, [&](const auto& other) {
+        return feature.IsIncompatibleWith(other->Header()) || other->IsIncompatibleWith(feature.Header());
+    });
+}
+
 } // namespace
 
 void V2Transport::StartSendingHandshake() noexcept
@@ -1020,7 +1046,7 @@ void V2Transport::StartSendingHandshake() noexcept
     // We cannot wipe m_send_garbage as it will still be used as AAD later in the handshake.
 }
 
-void V2Transport::SendVersionPacket(std::span<const std::byte> contents) noexcept
+void V2Transport::SendGarbageTerminator() noexcept
 {
     AssertLockHeld(m_send_mutex);
     // Append the garbage terminator to the send buffer.
@@ -1028,7 +1054,12 @@ void V2Transport::SendVersionPacket(std::span<const std::byte> contents) noexcep
     std::copy(m_cipher.GetSendGarbageTerminator().begin(),
               m_cipher.GetSendGarbageTerminator().end(),
               MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::GARBAGE_TERMINATOR_LEN).begin());
+}
 
+void V2Transport::SendVersionPacket(std::span<const std::byte> contents) noexcept
+{
+    AssertLockHeld(m_send_mutex);
+    Assume(contents.size() <= MAX_NEGOTIATION_PACKET_CONTENTS_LEN);
     // Construct version packet in the send buffer, with the sent garbage data as AAD.
     m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::EXPANSION + contents.size());
     m_cipher.Encrypt(
@@ -1040,16 +1071,41 @@ void V2Transport::SendVersionPacket(std::span<const std::byte> contents) noexcep
     ClearShrink(m_send_garbage);
 }
 
-V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept
+void V2Transport::SendFeaturePacket(uint8_t header, std::span<const uint8_t> data) noexcept
+{
+    AssertLockHeld(m_send_mutex);
+    // The contents of a feature packet are the header of its feature, followed by its data.
+    std::vector<uint8_t> contents;
+    contents.reserve(1 + data.size());
+    contents.push_back(header);
+    contents.insert(contents.end(), data.begin(), data.end());
+    m_send_buffer.resize(m_send_buffer.size() + BIP324Cipher::EXPANSION + contents.size());
+    m_cipher.Encrypt(
+        /*contents=*/MakeByteSpan(contents),
+        /*aad=*/{},
+        /*ignore=*/false,
+        /*output=*/MakeWritableByteSpan(m_send_buffer).last(BIP324Cipher::EXPANSION + contents.size()));
+}
+
+V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::span<const std::byte> ent32, std::vector<uint8_t> garbage, std::vector<std::unique_ptr<TransportFeature>> features) noexcept
     : m_cipher{key, ent32},
       m_initiating{initiating},
       m_nodeid{nodeid},
       m_v1_fallback{nodeid},
       m_recv_state{initiating ? RecvState::KEY : RecvState::KEY_MAYBE_V1},
+      m_features{std::move(features)},
       m_send_garbage{std::move(garbage)},
       m_send_state{initiating ? SendState::AWAITING_KEY : SendState::MAYBE_V1}
 {
     Assume(m_send_garbage.size() <= MAX_GARBAGE_LEN);
+    // A feature cannot have the reserved header, or the header of an earlier feature.
+    std::bitset<256> headers;
+    headers.set(TRANSPORT_FEATURE_HEADER_RESERVED);
+    for (auto it{m_features.begin()}; it != m_features.end();) {
+        const uint8_t header{(*it)->Header()};
+        it = Assume(!headers[header]) ? it + 1 : m_features.erase(it);
+        headers.set(header);
+    }
     // Start sending immediately if we're the initiator of the connection.
     if (initiating) {
         LOCK(m_send_mutex);
@@ -1057,9 +1113,9 @@ V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, std::s
     }
 }
 
-V2Transport::V2Transport(NodeId nodeid, bool initiating) noexcept
+V2Transport::V2Transport(NodeId nodeid, bool initiating, std::vector<std::unique_ptr<TransportFeature>> features) noexcept
     : V2Transport{nodeid, initiating, GenerateRandomKey(),
-                  MakeByteSpan(GetRandHash()), GenerateRandomGarbage()} {}
+                  MakeByteSpan(GetRandHash()), GenerateRandomGarbage(), std::move(features)} {}
 
 void V2Transport::SetReceiveState(RecvState recv_state) noexcept
 {
@@ -1076,6 +1132,9 @@ void V2Transport::SetReceiveState(RecvState recv_state) noexcept
         Assume(recv_state == RecvState::VERSION);
         break;
     case RecvState::VERSION:
+        Assume(recv_state == RecvState::FEATURE || recv_state == RecvState::APP);
+        break;
+    case RecvState::FEATURE:
         Assume(recv_state == RecvState::APP);
         break;
     case RecvState::APP:
@@ -1101,6 +1160,9 @@ void V2Transport::SetSendState(SendState send_state) noexcept
         Assume(send_state == SendState::V1 || send_state == SendState::AWAITING_KEY);
         break;
     case SendState::AWAITING_KEY:
+        Assume(send_state == SendState::NEGOTIATING || send_state == SendState::READY);
+        break;
+    case SendState::NEGOTIATING:
         Assume(send_state == SendState::READY);
         break;
     case SendState::READY:
@@ -1195,10 +1257,44 @@ bool V2Transport::ProcessReceivedKeyBytes() noexcept
         SetReceiveState(RecvState::GARB_GARBTERM);
         m_recv_buffer.clear();
 
-        // Switch sender state to READY.
-        SetSendState(SendState::READY);
+        // The garbage terminator is sent right away in both roles, as nothing that is negotiated
+        // affects it, and the peer is free to wait for it before it sends its version packet.
+        SendGarbageTerminator();
 
-        SendVersionPacket(VERSION_CONTENTS);
+        // As the responder, our features are advertised in the version packet. This is done
+        // before the sender state is chosen, as it can leave us without features to negotiate.
+        std::vector<TransportFeatureData> advertisement;
+        if (!m_initiating) {
+            for (auto it{m_features.begin()}; it != m_features.end();) {
+                auto payload{(*it)->GetAdvertisement()};
+                // A feature that does not keep to the limit is not advertised, so that it
+                // cannot be negotiated.
+                if (!Assume(payload.size() <= MAX_NEGOTIATION_PAYLOAD_LEN)) {
+                    it = m_features.erase(it);
+                    continue;
+                }
+                advertisement.push_back({(*it)->Header(), std::move(payload)});
+                ++it;
+            }
+        }
+
+        if (m_features.empty()) {
+            // Without features to negotiate, the version packet is empty in both roles, and
+            // nothing else can extend the handshake.
+            // Switch sender state to READY.
+            SetSendState(SendState::READY);
+
+            SendVersionPacket(VERSION_CONTENTS);
+        } else {
+            // No message can be sent before the features are negotiated and complete.
+            SetSendState(SendState::NEGOTIATING);
+
+            // As the initiator, we select from the features the responder advertises, so only the
+            // version packet has to wait until its version packet has been received.
+            if (!m_initiating) {
+                SendVersionPacket(MakeByteSpan(EncodeNegotiationPacket(advertisement)));
+            }
+        }
     } else {
         // We still have to receive more key bytes.
     }
@@ -1235,7 +1331,8 @@ bool V2Transport::ProcessReceivedGarbageBytes() noexcept
 bool V2Transport::ProcessReceivedPacketBytes() noexcept
 {
     AssertLockHeld(m_recv_mutex);
-    Assume(m_recv_state == RecvState::VERSION || m_recv_state == RecvState::APP);
+    AssertLockNotHeld(m_send_mutex);
+    Assume(m_recv_state == RecvState::VERSION || m_recv_state == RecvState::FEATURE || m_recv_state == RecvState::APP);
 
     // The maximum permitted contents length for a packet, consisting of:
     // - 0x00 byte: indicating long message type encoding
@@ -1277,9 +1374,10 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         if (!ignore) {
             switch (m_recv_state) {
             case RecvState::VERSION:
-                // Version message received; transition to application phase. The contents is
-                // ignored, but can be used for future extensions.
-                SetReceiveState(RecvState::APP);
+                if (!ProcessReceivedVersionPacket()) return false;
+                break;
+            case RecvState::FEATURE:
+                if (!ProcessReceivedFeaturePacket()) return false;
                 break;
             case RecvState::APP:
                 // Application message decrypted correctly. It can be extracted using GetReceivedMessage().
@@ -1299,6 +1397,128 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         // than 3 bytes but less than the packet's full ciphertext. Wait until those arrive.
     }
     return true;
+}
+
+bool V2Transport::ProcessReceivedVersionPacket() noexcept
+{
+    AssertLockHeld(m_recv_mutex);
+    AssertLockNotHeld(m_send_mutex);
+    Assume(m_recv_state == RecvState::VERSION);
+
+    if (m_features.empty()) {
+        // Version message received; transition to application phase. The contents is
+        // ignored, as there is nothing we could negotiate: as the responder we advertised no
+        // features, and as the initiator we have already sent a version packet that selects none.
+        SetReceiveState(RecvState::APP);
+        return true;
+    }
+
+    // We have features to negotiate, so the contents are a negotiation packet: the responder's
+    // advertisement if we are the initiator, and the initiator's selection otherwise.
+    if (m_recv_decode_buffer.size() > MAX_NEGOTIATION_PACKET_CONTENTS_LEN) {
+        LogDebug(BCLog::NET, "V2 transport error: negotiation packet too large (%u bytes), peer=%d\n", m_recv_decode_buffer.size(), m_nodeid);
+        return false;
+    }
+    const auto received{ParseNegotiationPacket(m_recv_decode_buffer)};
+    if (!received) {
+        LogDebug(BCLog::NET, "V2 transport error: cannot parse negotiation packet (%u bytes), peer=%d\n", m_recv_decode_buffer.size(), m_nodeid);
+        return false;
+    }
+
+    // A feature is negotiated if it is in both the advertisement and the selection.
+    std::vector<std::unique_ptr<TransportFeature>> negotiated;
+    if (m_initiating) {
+        // Select the features we support, going through them in the order they are advertised
+        // in: among mutually incompatible features, that is the responder's order of preference.
+        // Features we do not support are ignored.
+        std::vector<TransportFeatureData> selection;
+        for (const auto& [header, payload] : *received) {
+            auto feature{TakeFeature(m_features, header)};
+            if (!feature) continue;
+            if (IsIncompatibleWithAny(*feature, negotiated)) continue;
+            auto selection_payload{feature->ProcessAdvertisement(payload)};
+            if (!selection_payload) continue;
+            // A feature that does not keep to the limit is not selected.
+            if (!Assume(selection_payload->size() <= MAX_NEGOTIATION_PAYLOAD_LEN)) continue;
+            selection.push_back({header, std::move(*selection_payload)});
+            negotiated.push_back(std::move(feature));
+        }
+        LOCK(m_send_mutex);
+        SendVersionPacket(MakeByteSpan(EncodeNegotiationPacket(selection)));
+    } else {
+        // There is no way to proceed from a selection that contains a feature we did not
+        // advertise, mutually incompatible features, or a feature that cannot be performed, as the
+        // initiator takes every feature it selected to be negotiated.
+        for (const auto& [header, payload] : *received) {
+            auto feature{TakeFeature(m_features, header)};
+            if (!feature) {
+                LogDebug(BCLog::NET, "V2 transport error: selection of feature %u which was not advertised, peer=%d\n", header, m_nodeid);
+                return false;
+            }
+            if (IsIncompatibleWithAny(*feature, negotiated)) {
+                LogDebug(BCLog::NET, "V2 transport error: selection of feature %u which is incompatible with another, peer=%d\n", header, m_nodeid);
+                return false;
+            }
+            if (!feature->ProcessSelection(payload)) {
+                LogDebug(BCLog::NET, "V2 transport error: cannot perform selected feature %u, peer=%d\n", header, m_nodeid);
+                return false;
+            }
+            negotiated.push_back(std::move(feature));
+        }
+    }
+    m_features = std::move(negotiated);
+
+    LOCK(m_send_mutex);
+    for (const auto& feature : m_features) QueueFeaturePackets(*feature);
+    UpdateNegotiationState();
+    return true;
+}
+
+bool V2Transport::ProcessReceivedFeaturePacket() noexcept
+{
+    AssertLockHeld(m_recv_mutex);
+    AssertLockNotHeld(m_send_mutex);
+    Assume(m_recv_state == RecvState::FEATURE);
+
+    // The contents of a feature packet are the header of a negotiated feature, followed by data
+    // which that feature defines. A packet that is not one we expect means that the two sides
+    // disagree on what is being performed.
+    const std::span<const uint8_t> contents{m_recv_decode_buffer};
+    auto feature{contents.empty() ? nullptr : FindFeature(m_features, contents[0])};
+    if (!feature || !feature->ProcessFeaturePacket(contents.subspan(1))) {
+        LogDebug(BCLog::NET, "V2 transport error: unexpected feature packet (%u bytes), peer=%d\n", contents.size(), m_nodeid);
+        return false;
+    }
+
+    LOCK(m_send_mutex);
+    QueueFeaturePackets(*feature);
+    UpdateNegotiationState();
+    return true;
+}
+
+void V2Transport::QueueFeaturePackets(TransportFeature& feature) noexcept
+{
+    AssertLockHeld(m_recv_mutex);
+    AssertLockHeld(m_send_mutex);
+    while (const auto data{feature.TakeFeaturePacket()}) {
+        SendFeaturePacket(feature.Header(), *data);
+    }
+}
+
+void V2Transport::UpdateNegotiationState() noexcept
+{
+    AssertLockHeld(m_recv_mutex);
+    AssertLockHeld(m_send_mutex);
+    Assume(m_recv_state == RecvState::VERSION || m_recv_state == RecvState::FEATURE);
+
+    if (std::ranges::all_of(m_features, &TransportFeature::IsComplete)) {
+        // Nothing is left to send or receive for any negotiated feature (or none was negotiated),
+        // so every further packet contains a message.
+        SetReceiveState(RecvState::APP);
+        SetSendState(SendState::READY);
+    } else if (m_recv_state == RecvState::VERSION) {
+        SetReceiveState(RecvState::FEATURE);
+    }
 }
 
 size_t V2Transport::GetMaxBytesToProcess() noexcept
@@ -1325,6 +1545,7 @@ size_t V2Transport::GetMaxBytesToProcess() noexcept
         // Process garbage bytes one by one (because terminator may appear anywhere).
         return 1;
     case RecvState::VERSION:
+    case RecvState::FEATURE:
     case RecvState::APP:
         // These three states all involve decoding a packet. Process the length descriptor first,
         // so that we know where the current packet ends (and we don't process bytes from the next
@@ -1378,6 +1599,7 @@ bool V2Transport::ReceivedBytes(std::span<const uint8_t>& msg_bytes) noexcept
                 m_recv_buffer.reserve(MAX_GARBAGE_LEN + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
                 break;
             case RecvState::VERSION:
+            case RecvState::FEATURE:
             case RecvState::APP: {
                 // During states where a packet is being received, as much as is expected but never
                 // more than MAX_RESERVE_AHEAD bytes in addition to what is received so far.
@@ -1421,6 +1643,7 @@ bool V2Transport::ReceivedBytes(std::span<const uint8_t>& msg_bytes) noexcept
             break;
 
         case RecvState::VERSION:
+        case RecvState::FEATURE:
         case RecvState::APP:
             if (!ProcessReceivedPacketBytes()) return false;
             break;
@@ -1616,9 +1839,9 @@ Transport::Info V2Transport::GetInfo() const noexcept
     Transport::Info info;
 
     // Do not report v2 and session ID until the version packet has been received
-    // and verified (confirming that the other side very likely has the same keys as us).
-    if (m_recv_state != RecvState::KEY_MAYBE_V1 && m_recv_state != RecvState::KEY &&
-        m_recv_state != RecvState::GARB_GARBTERM && m_recv_state != RecvState::VERSION) {
+    // and verified (confirming that the other side very likely has the same keys as us),
+    // and every negotiated feature is complete.
+    if (m_recv_state == RecvState::APP || m_recv_state == RecvState::APP_READY) {
         info.transport_type = TransportProtocolType::V2;
         info.session_id = uint256(MakeUCharSpan(m_cipher.GetSessionID()));
     } else {
